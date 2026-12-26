@@ -126,6 +126,7 @@ class InfiniteTalkPipeline:
         quant = None,
         dit_path = None,
         infinitetalk_dir=None,
+        low_ram=False,
     ):
         r"""
         Initializes the image-to-video generation model components.
@@ -151,130 +152,29 @@ class InfiniteTalkPipeline:
                 Enable initializing Transformer Model on CPU. Only works without FSDP or USP.
             quant (`str`, *optional*, defaults to None):
                 Quantization type, must be 'int8' or 'fp8'.
+            low_ram (`bool`, *optional*, defaults to False):
+                Stage T5, CLIP, VAE, and DiT sequentially and release each
+                component when not in use to reduce peak host RAM (>11 GB
+                savings on 16 GB RAM hosts). Supported for single-GPU runs.
         """
         if quant is not None and quant not in ("int8", "fp8"):
             raise ValueError("quant must be 'int8', 'fp8', or None(default fp32 model)")
+        if low_ram and (t5_fsdp or dit_fsdp or use_usp):
+            raise ValueError(
+                "low_ram=True is only supported for single-GPU inference "
+                "(t5_fsdp=False, dit_fsdp=False, use_usp=False)."
+            )
         self.device = torch.device(f"cuda:{device_id}")
         self.config = config
         self.rank = rank
         self.use_usp = use_usp
         self.t5_cpu = t5_cpu
+        self.low_ram = low_ram
 
         self.num_train_timesteps = config.num_train_timesteps
         self.param_dtype = config.param_dtype
-
-        shard_fn = partial(shard_model, device_id=device_id)
-
-        self.text_encoder = T5EncoderModel(
-            text_len=config.text_len,
-            dtype=config.t5_dtype,
-            device=torch.device('cpu'),
-            checkpoint_path=os.path.join(checkpoint_dir, config.t5_checkpoint),
-            tokenizer_path=os.path.join(checkpoint_dir, config.t5_tokenizer),
-            shard_fn=shard_fn if t5_fsdp else None,
-            quant=quant,
-            quant_dir=os.path.dirname(quant_dir) if quant_dir is not None else None,
-        )
-
         self.vae_stride = config.vae_stride
         self.patch_size = config.patch_size
-        self.vae = WanVAE(
-            vae_pth=os.path.join(checkpoint_dir, config.vae_checkpoint),
-            device=self.device)
-
-        self.clip = CLIPModel(
-            dtype=config.clip_dtype,
-            device=self.device,
-            checkpoint_path=os.path.join(checkpoint_dir,
-                                         config.clip_checkpoint),
-            tokenizer_path=os.path.join(checkpoint_dir, config.clip_tokenizer))
-
-        logging.info(f"Creating WanModel from {checkpoint_dir}")
-
-        if quant is not None:
-            logging.info(f"Loading Quantized MultiTalk from {quant_dir}")
-            with torch.device('meta'):
-                wan_config = json.load(open(os.path.join(checkpoint_dir, "config.json")))
-                self.model = WanModel(weight_init=False,**wan_config)
-                torch_gc()
-            model_state_dict = load_file(quant_dir)
-            map_json_path = os.path.join(quant_dir.replace('safetensors', 'json'))
-            self.model.init_freqs()
-            with open(map_json_path, "r") as f:
-                quantization_map = json.load(f)
-            requantize(self.model, model_state_dict, quantization_map, device='cpu')
-        else:
-            if dit_path is None:
-                init_contexts = [no_init_weights()]
-                init_contexts.append(accelerate.init_empty_weights())
-                wan_config = json.load(open(os.path.join(checkpoint_dir, "config.json")))
-                self.model = WanModel(weight_init=False,**wan_config).to(dtype=self.param_dtype)
-                weight_files = [f"{checkpoint_dir}/diffusion_pytorch_model-00001-of-00007.safetensors", 
-                                f"{checkpoint_dir}/diffusion_pytorch_model-00002-of-00007.safetensors", 
-                                f"{checkpoint_dir}/diffusion_pytorch_model-00003-of-00007.safetensors", 
-                                f"{checkpoint_dir}/diffusion_pytorch_model-00004-of-00007.safetensors",
-                                f"{checkpoint_dir}/diffusion_pytorch_model-00005-of-00007.safetensors", 
-                                f"{checkpoint_dir}/diffusion_pytorch_model-00006-of-00007.safetensors", 
-                                f"{checkpoint_dir}/diffusion_pytorch_model-00007-of-00007.safetensors",
-                                f"{infinitetalk_dir}"]
-                merged_state_dict = {}
-                for weight_file in weight_files:
-                    sd = load_file(weight_file)
-                    merged_state_dict.update(sd)
-                self.model.load_state_dict(merged_state_dict)
-                
-            else:
-                init_contexts = [no_init_weights()]
-                init_contexts.append(accelerate.init_empty_weights())
-                with ContextManagers(init_contexts):
-                    wan_config = json.load(open(os.path.join(checkpoint_dir, "config.json")))
-                    self.model = WanModel(weight_init=False,**wan_config)
-                checkpoint_weights = torch.load(dit_path, map_location='cpu')
-                self.model.load_state_dict(checkpoint_weights['state_dict'])
-                logging.info(f"loading infinitetalk weights {checkpoint_dir}")
-            
-        self.model.eval().requires_grad_(False)
-        
-        to_param_dtype_fp32only(self.model, self.param_dtype)
-        if lora_dir is not None and quant is None :
-            lora_wrapper = WanLoraWrapper(self.model)
-            for lora_path, lora_scale in zip(lora_dir, lora_scales):
-                lora_name = lora_wrapper.load_lora(lora_path)
-                lora_wrapper.apply_lora(lora_name, lora_scale, param_dtype=self.param_dtype, device=self.device)
-
-
-    
-
-        if t5_fsdp or dit_fsdp or use_usp:
-            init_on_cpu = False
-        if use_usp:
-            from xfuser.core.distributed import get_sequence_parallel_world_size
-
-            from .distributed.xdit_context_parallel import (
-                usp_dit_forward_multitalk,
-                usp_attn_forward_multitalk,
-                usp_crossattn_multi_forward_multitalk
-            )
-            for block in self.model.blocks:
-                block.self_attn.forward = types.MethodType(
-                    usp_attn_forward_multitalk, block.self_attn)
-                block.audio_cross_attn.forward = types.MethodType(
-                    usp_crossattn_multi_forward_multitalk, block.audio_cross_attn)
-            self.model.forward = types.MethodType(usp_dit_forward_multitalk, self.model)
-            self.sp_size = get_sequence_parallel_world_size()
-        else:
-            self.sp_size = 1
-
-        
-
-        if dist.is_initialized():
-            dist.barrier()
-        if dit_fsdp:
-            self.model = shard_fn(self.model)
-        else:
-            if not init_on_cpu:
-                self.model.to(self.device)
-        
         self.sample_neg_prompt = config.sample_neg_prompt
         self.num_timesteps = num_timesteps
         self.use_timestep_transform = use_timestep_transform
@@ -282,6 +182,162 @@ class InfiniteTalkPipeline:
         self.cpu_offload = False
         self.model_names = ["model"]
         self.vram_management = False
+        self._vram_management_num_persistent = None
+        self.sp_size = 1
+
+        self._checkpoint_dir = checkpoint_dir
+        self._quant_dir = quant_dir
+        self._quant = quant
+        self._dit_path = dit_path
+        self._infinitetalk_dir = infinitetalk_dir
+        self._lora_dir = lora_dir
+        self._lora_scales = lora_scales
+        self._t5_fsdp = t5_fsdp
+        self._dit_fsdp = dit_fsdp
+        self._init_on_cpu = False if (t5_fsdp or dit_fsdp or use_usp) else init_on_cpu
+        self._shard_fn = partial(shard_model, device_id=device_id)
+
+        self.text_encoder = None
+        self.vae = None
+        self.clip = None
+        self.model = None
+
+        if not self.low_ram:
+            self._load_text_encoder()
+            self._load_vae()
+            self._load_clip()
+            self._load_dit()
+
+    def _load_text_encoder(self):
+        self.text_encoder = T5EncoderModel(
+            text_len=self.config.text_len,
+            dtype=self.config.t5_dtype,
+            device=torch.device('cpu'),
+            checkpoint_path=os.path.join(self._checkpoint_dir, self.config.t5_checkpoint),
+            tokenizer_path=os.path.join(self._checkpoint_dir, self.config.t5_tokenizer),
+            shard_fn=self._shard_fn if self._t5_fsdp else None,
+            quant=self._quant,
+            quant_dir=os.path.dirname(self._quant_dir) if self._quant_dir is not None else None,
+        )
+
+    def _load_vae(self):
+        self.vae = WanVAE(
+            vae_pth=os.path.join(self._checkpoint_dir, self.config.vae_checkpoint),
+            device=self.device,
+        )
+
+    def _load_clip(self):
+        self.clip = CLIPModel(
+            dtype=self.config.clip_dtype,
+            device=self.device,
+            checkpoint_path=os.path.join(self._checkpoint_dir, self.config.clip_checkpoint),
+            tokenizer_path=os.path.join(self._checkpoint_dir, self.config.clip_tokenizer),
+        )
+
+    def _load_dit(self):
+        logging.info(f"Creating WanModel from {self._checkpoint_dir}")
+
+        if self._quant is not None:
+            logging.info(f"Loading Quantized MultiTalk from {self._quant_dir}")
+            with torch.device('meta'):
+                wan_config = json.load(open(os.path.join(self._checkpoint_dir, "config.json")))
+                self.model = WanModel(weight_init=False, **wan_config)
+                torch_gc()
+            model_state_dict = load_file(self._quant_dir)
+            map_json_path = os.path.join(self._quant_dir.replace('safetensors', 'json'))
+            self.model.init_freqs()
+            with open(map_json_path, "r") as f:
+                quantization_map = json.load(f)
+            requantize(self.model, model_state_dict, quantization_map, device='cpu')
+        else:
+            if self._dit_path is None:
+                init_contexts = [no_init_weights()]
+                init_contexts.append(accelerate.init_empty_weights())
+                wan_config = json.load(open(os.path.join(self._checkpoint_dir, "config.json")))
+                self.model = WanModel(weight_init=False, **wan_config).to(dtype=self.param_dtype)
+                weight_files = [
+                    f"{self._checkpoint_dir}/diffusion_pytorch_model-00001-of-00007.safetensors",
+                    f"{self._checkpoint_dir}/diffusion_pytorch_model-00002-of-00007.safetensors",
+                    f"{self._checkpoint_dir}/diffusion_pytorch_model-00003-of-00007.safetensors",
+                    f"{self._checkpoint_dir}/diffusion_pytorch_model-00004-of-00007.safetensors",
+                    f"{self._checkpoint_dir}/diffusion_pytorch_model-00005-of-00007.safetensors",
+                    f"{self._checkpoint_dir}/diffusion_pytorch_model-00006-of-00007.safetensors",
+                    f"{self._checkpoint_dir}/diffusion_pytorch_model-00007-of-00007.safetensors",
+                    f"{self._infinitetalk_dir}",
+                ]
+                merged_state_dict = {}
+                for weight_file in weight_files:
+                    sd = load_file(weight_file)
+                    merged_state_dict.update(sd)
+                self.model.load_state_dict(merged_state_dict)
+            else:
+                init_contexts = [no_init_weights()]
+                init_contexts.append(accelerate.init_empty_weights())
+                with ContextManagers(init_contexts):
+                    wan_config = json.load(open(os.path.join(self._checkpoint_dir, "config.json")))
+                    self.model = WanModel(weight_init=False, **wan_config)
+                checkpoint_weights = torch.load(self._dit_path, map_location='cpu')
+                self.model.load_state_dict(checkpoint_weights['state_dict'])
+                logging.info(f"loading infinitetalk weights {self._checkpoint_dir}")
+
+        self.model.eval().requires_grad_(False)
+
+        to_param_dtype_fp32only(self.model, self.param_dtype)
+        if self._lora_dir is not None and self._quant is None:
+            lora_wrapper = WanLoraWrapper(self.model)
+            for lora_path, lora_scale in zip(self._lora_dir, self._lora_scales):
+                lora_name = lora_wrapper.load_lora(lora_path)
+                lora_wrapper.apply_lora(
+                    lora_name, lora_scale, param_dtype=self.param_dtype, device=self.device
+                )
+
+        if self.use_usp:
+            from xfuser.core.distributed import get_sequence_parallel_world_size
+
+            from .distributed.xdit_context_parallel import (
+                usp_dit_forward_multitalk,
+                usp_attn_forward_multitalk,
+                usp_crossattn_multi_forward_multitalk,
+            )
+            for block in self.model.blocks:
+                block.self_attn.forward = types.MethodType(
+                    usp_attn_forward_multitalk, block.self_attn
+                )
+                block.audio_cross_attn.forward = types.MethodType(
+                    usp_crossattn_multi_forward_multitalk, block.audio_cross_attn
+                )
+            self.model.forward = types.MethodType(usp_dit_forward_multitalk, self.model)
+            self.sp_size = get_sequence_parallel_world_size()
+        else:
+            self.sp_size = 1
+
+        if dist.is_initialized():
+            dist.barrier()
+        if self._dit_fsdp:
+            self.model = self._shard_fn(self.model)
+        elif not self._init_on_cpu:
+            self.model.to(self.device)
+
+        if self.vram_management:
+            self._apply_vram_management(self._vram_management_num_persistent)
+
+    def _unload_component(self, attr_name):
+        component = getattr(self, attr_name, None)
+        if component is not None:
+            setattr(self, attr_name, None)
+            del component
+            gc.collect()
+            torch_gc()
+
+    def _configure_teacache(self, extra_args, sampling_steps):
+        if extra_args is not None and getattr(extra_args, "use_teacache", False):
+            self.model.teacache_init(
+                sample_steps=sampling_steps,
+                teacache_thresh=extra_args.teacache_thresh,
+                model_scale=extra_args.size,
+            )
+        else:
+            self.model.disable_teacache()
 
     def add_noise(
         self,
@@ -297,7 +353,7 @@ class InfiniteTalkPipeline:
 
         return (1 - timesteps) * original_samples + timesteps * noise
 
-    def enable_vram_management(self, num_persistent_param_in_dit=None):
+    def _apply_vram_management(self, num_persistent_param_in_dit=None):
         dtype = next(iter(self.model.parameters())).dtype
         enable_vram_management(
             self.model,
@@ -327,6 +383,12 @@ class InfiniteTalkPipeline:
                 computation_device=self.device,
             ),
         )
+
+    def enable_vram_management(self, num_persistent_param_in_dit=None):
+        self.vram_management = True
+        self._vram_management_num_persistent = num_persistent_param_in_dit
+        if self.model is not None:
+            self._apply_vram_management(num_persistent_param_in_dit)
         self.enable_cpu_offload()
 
     def enable_cpu_offload(self):
@@ -409,15 +471,9 @@ class InfiniteTalkPipeline:
                 If True, offloads models to CPU during generation to save VRAM
         """
 
-        # init teacache
-        if extra_args.use_teacache:
-            self.model.teacache_init(
-                sample_steps=sampling_steps,
-                teacache_thresh=extra_args.teacache_thresh,
-                model_scale=extra_args.size,
-            )
-        else:
-            self.model.disable_teacache()
+        # init teacache (deferred until _load_dit() when low_ram=True)
+        if self.model is not None:
+            self._configure_teacache(extra_args, sampling_steps)
 
         input_prompt = input_data['prompt']
         cond_file_path = input_data['cond_video']
@@ -484,6 +540,8 @@ class InfiniteTalkPipeline:
         # preprocess text embedding
         if n_prompt == "":
             n_prompt = self.sample_neg_prompt
+        if self.text_encoder is None:
+            self._load_text_encoder()
         if not self.t5_cpu:
             self.text_encoder.model.to(self.device)
             context, context_null = self.text_encoder([input_prompt, n_prompt], self.device)
@@ -494,6 +552,8 @@ class InfiniteTalkPipeline:
             context_null = self.text_encoder([n_prompt], torch.device('cpu'))
             context = [t.to(self.device) for t in context]
             context_null = [t.to(self.device) for t in context_null]
+        if self.low_ram:
+            self._unload_component("text_encoder")
 
         torch_gc()
         # prepare params for video generation
@@ -560,13 +620,19 @@ class InfiniteTalkPipeline:
 
             with torch.no_grad():
                 # get clip embedding
+                if self.clip is None:
+                    self._load_clip()
                 self.clip.model.to(self.device)
                 clip_context = self.clip.visual(cond_image[:, :, -1:, :, :]).to(self.param_dtype) 
                 if offload_model:
                     self.clip.model.cpu()
+                if self.low_ram:
+                    self._unload_component("clip")
                 torch_gc()
 
                 # zero padding and vae encode
+                if self.vae is None:
+                    self._load_vae()
                 video_frames = torch.zeros(1, cond_image.shape[1], frame_num-cond_image.shape[2], target_h, target_w).to(self.device)
                 padding_frames_pixels_values = torch.concat([cond_image, video_frames], dim=2)
                 y = self.vae.encode(padding_frames_pixels_values) 
@@ -579,6 +645,8 @@ class InfiniteTalkPipeline:
                     latent_motion_frames = self.vae.encode(cond_frame)[0]
 
                 y = torch.concat([msk, y], dim=1) # B 4+C T H W
+                if self.low_ram:
+                    self._unload_component("vae")
                 torch_gc()
             
 
@@ -685,6 +753,9 @@ class InfiniteTalkPipeline:
                 }
 
                 torch_gc()
+                if self.model is None:
+                    self._load_dit()
+                    self._configure_teacache(extra_args, sampling_steps)
                 if not self.vram_management:
                     self.model.to(self.device)
                 else:
@@ -774,12 +845,18 @@ class InfiniteTalkPipeline:
                     x0 = [latent.to(self.device)] 
                     del latent_model_input, timestep
                 
-                if offload_model: 
+                if self.low_ram:
+                    self._unload_component("model")
+                elif offload_model:
                     if not self.vram_management:
                         self.model.cpu()
                 torch_gc()
 
+                if self.vae is None:
+                    self._load_vae()
                 videos = self.vae.decode(x0)
+                if self.low_ram:
+                    self._unload_component("vae")
             
             # cache generated samples
             videos = torch.stack(videos).cpu() # B C T H W

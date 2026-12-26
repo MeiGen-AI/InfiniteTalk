@@ -134,6 +134,12 @@ def _parse_args():
         help="Whether to offload the model to CPU after each model forward, reducing GPU memory usage."
     )
     parser.add_argument(
+        "--low_ram",
+        action="store_true",
+        default=False,
+        help="Stage T5, CLIP, VAE, and DiT sequentially and free each when idle to reduce peak CPU RAM."
+    )
+    parser.add_argument(
         "--ulysses_size",
         type=int,
         default=1,
@@ -536,7 +542,8 @@ def generate(args):
         lora_scales=args.lora_scale,
         quant=args.quant,
         dit_path=args.dit_path,
-        infinitetalk_dir=args.infinitetalk_dir
+        infinitetalk_dir=args.infinitetalk_dir,
+        low_ram=args.low_ram,
     )
     if args.num_persistent_param_in_dit is not None:
         wan_i2v.vram_management = True
