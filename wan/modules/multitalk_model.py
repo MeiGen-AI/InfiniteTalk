@@ -1,7 +1,9 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
+from collections import OrderedDict
 import math
 import numpy as np
 import os
+import weakref
 import torch
 import torch.cuda.amp as amp
 import torch.nn as nn
@@ -50,30 +52,52 @@ def rope_params(max_seq_len, dim, theta=10000):
     return freqs
 
 
+_ROPE_CACHE_MAXSIZE = 32
+_ROPE_FREQS_CACHE = OrderedDict()
+
+
 @amp.autocast(enabled=False)
 def rope_apply(x, grid_sizes, freqs):
     s, n, c = x.size(1), x.size(2), x.size(3) // 2
-
-    freqs = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
+    dtype = x.dtype
 
     output = []
+    freqs_split = None
+    freqs_ver = getattr(freqs, '_version', None)
     for i, (f, h, w) in enumerate(grid_sizes.tolist()):
         seq_len = f * h * w
+        key = (f, h, w, c, x.device)
+        cached = _ROPE_FREQS_CACHE.get(key)
+        freqs_i = None
+        if cached is not None:
+            ref_fn, cached_ver, cached_freqs = cached
+            if ref_fn() is freqs and cached_ver == freqs_ver:
+                _ROPE_FREQS_CACHE.move_to_end(key)
+                freqs_i = cached_freqs
 
-        x_i = torch.view_as_complex(x[i, :s].to(torch.float64).reshape(
-            s, n, -1, 2))
-        freqs_i = torch.cat([
-            freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
-            freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
-            freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1)
-        ],
-                            dim=-1).reshape(seq_len, 1, -1)
-        freqs_i = freqs_i.to(device=x_i.device)
-        x_i = torch.view_as_real(x_i * freqs_i).flatten(2)
-        x_i = torch.cat([x_i, x[i, seq_len:]])
+        if freqs_i is None:
+            if freqs_split is None:
+                freqs_split = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
+            freqs_i = torch.cat([
+                freqs_split[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+                freqs_split[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+                freqs_split[2][:w].view(1, 1, w, -1).expand(f, h, w, -1),
+            ],
+                                dim=-1).reshape(seq_len, 1, -1).to(
+                                    device=x.device, dtype=torch.complex64)
+            _ROPE_FREQS_CACHE[key] = (weakref.ref(freqs), freqs_ver, freqs_i)
+            _ROPE_FREQS_CACHE.move_to_end(key)
+            if len(_ROPE_FREQS_CACHE) > _ROPE_CACHE_MAXSIZE:
+                _ROPE_FREQS_CACHE.popitem(last=False)
+
+        x_i = torch.view_as_complex(
+            x[i, :seq_len].to(torch.float32).reshape(seq_len, n, -1, 2))
+        x_i = torch.view_as_real(x_i * freqs_i).flatten(2).to(dtype)
+        if seq_len < s:
+            x_i = torch.cat([x_i, x[i, seq_len:]], dim=0)
 
         output.append(x_i)
-    return torch.stack(output).float()
+    return torch.stack(output)
 
 
 class WanRMSNorm(nn.Module):
@@ -287,18 +311,24 @@ class WanAttentionBlock(nn.Module):
 
         dtype = x.dtype
         assert e.dtype == torch.float32
-        with amp.autocast(dtype=torch.float32):
-            e = (self.modulation.to(e.device) + e).chunk(6, dim=1)
+        e = (self.modulation.to(device=e.device, dtype=torch.float32) + e).chunk(6, dim=1)
         assert e[0].dtype == torch.float32
 
-        # self-attention
+        # self-attention (keep DRAM in activation dtype; F.layer_norm accumulates in fp32 internally)
+        w1 = None if self.norm1.weight is None else self.norm1.weight.to(dtype)
+        b1 = None if self.norm1.bias is None else self.norm1.bias.to(dtype)
+        z1 = F.layer_norm(x, self.norm1.normalized_shape, w1, b1, self.norm1.eps)
+        scale1 = (1.0 + e[1]).to(dtype)
+        shift1 = e[0].to(dtype)
+        if torch.is_grad_enabled():
+            z1 = z1 * scale1 + shift1
+        else:
+            z1.mul_(scale1).add_(shift1)
         y, x_ref_attn_map = self.self_attn(
-            (self.norm1(x).float() * (1 + e[1]) + e[0]).type_as(x), seq_lens, grid_sizes,
-            freqs, ref_target_masks=ref_target_masks)
-        with amp.autocast(dtype=torch.float32):
-            x = x + y * e[2]
-        
-        x = x.to(dtype)
+            z1, seq_lens, grid_sizes, freqs, ref_target_masks=ref_target_masks)
+        del z1
+        x = torch.addcmul(x, y, e[2].to(dtype))
+        del y
 
         # cross-attention of text
         x = x + self.cross_attn(self.norm3(x), context, context_lens)
@@ -308,12 +338,19 @@ class WanAttentionBlock(nn.Module):
                                         shape=grid_sizes[0], x_ref_attn_map=x_ref_attn_map, human_num=human_num)
         x = x + x_a
 
-        y = self.ffn((self.norm2(x).float() * (1 + e[4]) + e[3]).to(dtype))
-        with amp.autocast(dtype=torch.float32):
-            x = x + y * e[5]
-
-
-        x = x.to(dtype)
+        w2 = None if self.norm2.weight is None else self.norm2.weight.to(dtype)
+        b2 = None if self.norm2.bias is None else self.norm2.bias.to(dtype)
+        z2 = F.layer_norm(x, self.norm2.normalized_shape, w2, b2, self.norm2.eps)
+        scale2 = (1.0 + e[4]).to(dtype)
+        shift2 = e[3].to(dtype)
+        if torch.is_grad_enabled():
+            z2 = z2 * scale2 + shift2
+        else:
+            z2.mul_(scale2).add_(shift2)
+        y = self.ffn(z2)
+        del z2
+        x = torch.addcmul(x, y, e[5].to(dtype))
+        del y
 
         return x
 

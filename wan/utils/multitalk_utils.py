@@ -117,31 +117,64 @@ def calculate_x_ref_attn_map(visual_q, ref_k, ref_target_masks, mode='mean', att
     return torch.concat(x_ref_attn_maps, dim=0)
 
 
-def get_attn_map_with_target(visual_q, ref_k, shape, ref_target_masks=None, split_num=2, enable_sp=False):
+def get_attn_map_with_target(visual_q, ref_k, shape, ref_target_masks=None, split_num=8, enable_sp=False):
     """Args:
-        query (torch.tensor): B M H K
-        key (torch.tensor): B M H K
+        visual_q (torch.tensor): B M H K
+        ref_k (torch.tensor): B M H K
         shape (tuple): (N_t, N_h, N_w)
-        ref_target_masks: [B, N_h * N_w]
+        ref_target_masks: [class_num, N_h * N_w]
     """
 
     N_t, N_h, N_w = shape
+    x_seqlens = int(N_h) * int(N_w)
+    _, seq_lens, heads, head_dim = visual_q.shape
+    class_num, _ = ref_target_masks.shape
+
+    # Exact short-circuit for uniform non-zero masks (e.g. single-speaker all-ones mask):
+    # since softmax(QK^T / sqrt(d)) sums to 1 along the key dimension,
+    # sum_j(attn_ij * c) / (c * x_seqlens) == 1.0 / x_seqlens identically.
+    if (
+        ref_target_masks.numel() > 0
+        and (ref_target_masks[:, :1] != 0).all()
+        and (ref_target_masks == ref_target_masks[:, :1]).all()
+    ):
+        return torch.full(
+            (class_num, seq_lens),
+            1.0 / x_seqlens,
+            device=visual_q.device,
+            dtype=visual_q.dtype,
+        )
+
     if enable_sp:
         ref_k = get_sp_group().all_gather(ref_k, dim=1)
-    
-    x_seqlens = N_h * N_w
-    ref_k     = ref_k[:, :x_seqlens]
-    _, seq_lens, heads, _ = visual_q.shape
-    class_num, _ = ref_target_masks.shape
-    x_ref_attn_maps = torch.zeros(class_num, seq_lens).to(visual_q.device).to(visual_q.dtype)
 
-    split_chunk = heads // split_num
-    
-    for i in range(split_num):
-        x_ref_attn_maps_perhead = calculate_x_ref_attn_map(visual_q[:, :, i*split_chunk:(i+1)*split_chunk, :], ref_k[:, :, i*split_chunk:(i+1)*split_chunk, :], ref_target_masks)
-        x_ref_attn_maps += x_ref_attn_maps_perhead
-    
-    return x_ref_attn_maps / split_num
+    ref_k = ref_k[:, :x_seqlens].to(device=visual_q.device, dtype=visual_q.dtype)
+    masks_t = ref_target_masks.to(device=visual_q.device, dtype=visual_q.dtype)
+    masks_norm_T = (masks_t / masks_t.sum(dim=-1, keepdim=True)).transpose(0, 1)
+
+    num_chunks = max(1, min(int(split_num), heads))
+    base_chunk, rem = divmod(heads, num_chunks)
+    scale = 1.0 / (head_dim ** 0.5)
+
+    x_ref_attn_maps = torch.zeros(
+        class_num, seq_lens, device=visual_q.device, dtype=visual_q.dtype
+    )
+
+    h_start = 0
+    for i in range(num_chunks):
+        h_end = h_start + base_chunk + (1 if i < rem else 0)
+        vq = (visual_q[:, :, h_start:h_end, :] * scale).transpose(1, 2)
+        rk = ref_k[:, :, h_start:h_end, :].transpose(1, 2)
+        attn = torch.matmul(vq, rk.transpose(-2, -1)).softmax(dim=-1)
+        x_ref_attn_maps += (
+            torch.matmul(attn.to(visual_q.dtype), masks_norm_T)
+            .sum(dim=1)[0]
+            .transpose(0, 1)
+        )
+        del vq, rk, attn
+        h_start = h_end
+
+    return x_ref_attn_maps / heads
 
 
 def rotate_half(x):
