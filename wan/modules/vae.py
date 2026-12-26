@@ -643,6 +643,24 @@ class WanVAE:
             pretrained_path=vae_pth,
             z_dim=z_dim,
         ).eval().requires_grad_(False).to(device)
+        self._fast_vae = False
+        self._fast_vae_dtype = None
+        self._fast_vae_scale = None
+
+    def enable_fast_decode(self, dtype=torch.bfloat16):
+        """Enable opt-in fast 3D VAE decode (native cuDNN pad, fused RMS+SiLU, list-cat)."""
+        from .fast_vae import patch_wan_vae_fast
+
+        patch_wan_vae_fast(self.model)
+        self.model.conv2 = self.model.conv2.to(device=self.device, dtype=dtype)
+        self.model.decoder = self.model.decoder.to(device=self.device, dtype=dtype)
+        self._fast_vae_dtype = dtype
+        self._fast_vae_scale = [
+            s.to(device=self.device, dtype=dtype) if isinstance(s, torch.Tensor) else s
+            for s in self.scale
+        ]
+        self._fast_vae = True
+        return self
 
     def encode(self, videos):
         """
@@ -655,6 +673,22 @@ class WanVAE:
             ]
 
     def decode(self, zs):
+        if self._fast_vae:
+            from .fast_vae import fast_decode_listcat
+
+            with torch.no_grad():
+                return [
+                    fast_decode_listcat(
+                        self.model,
+                        u.unsqueeze(0).to(
+                            device=self.device,
+                            dtype=self._fast_vae_dtype,
+                            memory_format=torch.channels_last_3d,
+                        ),
+                        self._fast_vae_scale,
+                    ).squeeze(0)
+                    for u in zs
+                ]
         with amp.autocast(dtype=self.dtype):
             return [
                 self.model.decode(u.unsqueeze(0),

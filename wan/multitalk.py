@@ -30,6 +30,7 @@ from .modules.multitalk_model import WanModel, WanLayerNorm, WanRMSNorm
 from .modules.t5 import T5EncoderModel, T5LayerNorm, T5RelativeEmbedding
 from .modules.vae import WanVAE, CausalConv3d, RMS_norm, Upsample
 from .utils.multitalk_utils import MomentumBuffer, adaptive_projected_guidance, match_and_blend_colors
+from .utils.stage1_cache import Stage1CondCache
 from src.vram_management import AutoWrappedQLinear, AutoWrappedLinear, AutoWrappedModule, enable_vram_management
 from wan.utils.utils import convert_video_to_h264, extract_specific_frames, get_video_codec
 from wan.wan_lora import WanLoraWrapper
@@ -419,6 +420,17 @@ class InfiniteTalkPipeline:
         else:
             self.model.disable_teacache()
 
+        use_fast_vae = bool(getattr(extra_args, 'fast_vae', False))
+        vae_dtype_map = {
+            'bf16': torch.bfloat16,
+            'fp16': torch.float16,
+            'fp32': torch.float32,
+        }
+        vae_dtype = vae_dtype_map.get(getattr(extra_args, 'vae_dtype', 'bf16'), torch.bfloat16)
+        cond_cache = Stage1CondCache(getattr(extra_args, 'cond_cache_dir', None))
+        if use_fast_vae and getattr(self, 'vae', None) is not None:
+            self.vae.enable_fast_decode(dtype=vae_dtype)
+
         input_prompt = input_data['prompt']
         cond_file_path = input_data['cond_video']
         codec = get_video_codec(cond_file_path)
@@ -484,16 +496,32 @@ class InfiniteTalkPipeline:
         # preprocess text embedding
         if n_prompt == "":
             n_prompt = self.sample_neg_prompt
-        if not self.t5_cpu:
-            self.text_encoder.model.to(self.device)
-            context, context_null = self.text_encoder([input_prompt, n_prompt], self.device)
-            if offload_model:
-                self.text_encoder.model.cpu()
+        t5_cache_key = (
+            cond_cache.t5_key(
+                input_prompt,
+                n_prompt,
+                max_len=self.config.text_len,
+                dtype=self.config.t5_dtype,
+            )
+            if cond_cache.enabled
+            else None
+        )
+        cached_t5 = cond_cache.load_t5(t5_cache_key, device=self.device) if t5_cache_key else None
+        if cached_t5 is not None:
+            context, context_null = cached_t5
         else:
-            context = self.text_encoder([input_prompt], torch.device('cpu'))
-            context_null = self.text_encoder([n_prompt], torch.device('cpu'))
-            context = [t.to(self.device) for t in context]
-            context_null = [t.to(self.device) for t in context_null]
+            if not self.t5_cpu:
+                self.text_encoder.model.to(self.device)
+                context, context_null = self.text_encoder([input_prompt, n_prompt], self.device)
+                if offload_model:
+                    self.text_encoder.model.cpu()
+            else:
+                context = self.text_encoder([input_prompt], torch.device('cpu'))
+                context_null = self.text_encoder([n_prompt], torch.device('cpu'))
+                context = [t.to(self.device) for t in context]
+                context_null = [t.to(self.device) for t in context_null]
+            if t5_cache_key:
+                cond_cache.save_t5(t5_cache_key, context, context_null)
 
         torch_gc()
         # prepare params for video generation
@@ -559,27 +587,59 @@ class InfiniteTalkPipeline:
             msk = msk.transpose(1, 2).to(self.param_dtype) # B 4 T H W
 
             with torch.no_grad():
-                # get clip embedding
-                self.clip.model.to(self.device)
-                clip_context = self.clip.visual(cond_image[:, :, -1:, :, :]).to(self.param_dtype) 
-                if offload_model:
-                    self.clip.model.cpu()
-                torch_gc()
-
-                # zero padding and vae encode
-                video_frames = torch.zeros(1, cond_image.shape[1], frame_num-cond_image.shape[2], target_h, target_w).to(self.device)
-                padding_frames_pixels_values = torch.concat([cond_image, video_frames], dim=2)
-                y = self.vae.encode(padding_frames_pixels_values) 
-                y = torch.stack(y).to(self.param_dtype) # B C T H W
                 cur_motion_frames_latent_num = int(1 + (cur_motion_frames_num-1) // 4)
-
-                if is_first_clip:
-                    latent_motion_frames = self.vae.encode(cond_image)[0]
+                img_cache_key = (
+                    cond_cache.image_key(
+                        cond_file_path,
+                        target_h,
+                        target_w,
+                        frame_num,
+                        dtype=self.param_dtype,
+                    )
+                    if (cond_cache.enabled and is_first_clip and os.path.isfile(cond_file_path))
+                    else None
+                )
+                cached_img = (
+                    cond_cache.load_image_cond(
+                        img_cache_key,
+                        device=self.device,
+                        dtype=self.param_dtype,
+                    )
+                    if img_cache_key
+                    else None
+                )
+                if cached_img is not None:
+                    clip_context = cached_img['clip_context']
+                    y = cached_img['y']
+                    latent_motion_frames = cached_img['latent_motion_frames']
                 else:
-                    latent_motion_frames = self.vae.encode(cond_frame)[0]
+                    # get clip embedding
+                    self.clip.model.to(self.device)
+                    clip_context = self.clip.visual(cond_image[:, :, -1:, :, :]).to(self.param_dtype) 
+                    if offload_model:
+                        self.clip.model.cpu()
+                    torch_gc()
 
-                y = torch.concat([msk, y], dim=1) # B 4+C T H W
-                torch_gc()
+                    # zero padding and vae encode
+                    video_frames = torch.zeros(1, cond_image.shape[1], frame_num-cond_image.shape[2], target_h, target_w).to(self.device)
+                    padding_frames_pixels_values = torch.concat([cond_image, video_frames], dim=2)
+                    y = self.vae.encode(padding_frames_pixels_values) 
+                    y = torch.stack(y).to(self.param_dtype) # B C T H W
+
+                    if is_first_clip:
+                        latent_motion_frames = self.vae.encode(cond_image)[0]
+                    else:
+                        latent_motion_frames = self.vae.encode(cond_frame)[0]
+
+                    y = torch.concat([msk, y], dim=1) # B 4+C T H W
+                    if img_cache_key:
+                        cond_cache.save_image_cond(
+                            img_cache_key,
+                            clip_context,
+                            y,
+                            latent_motion_frames,
+                        )
+                    torch_gc()
             
 
             # construct human mask
@@ -785,7 +845,12 @@ class InfiniteTalkPipeline:
             videos = torch.stack(videos).cpu() # B C T H W
             # >>> START OF COLOR CORRECTION STEP <<<
             if color_correction_strength > 0.0 and original_color_reference is not None:
-                videos = match_and_blend_colors(videos, original_color_reference, color_correction_strength)
+                videos = match_and_blend_colors(
+                    videos,
+                    original_color_reference,
+                    color_correction_strength,
+                    use_gpu=use_fast_vae,
+                )
             # >>> END OF COLOR CORRECTION STEP <<<
 
             if is_first_clip:
