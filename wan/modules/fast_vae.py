@@ -16,6 +16,7 @@ Optimizations:
    for the CPU skimage loop in match_and_blend_colors).
 """
 
+from contextlib import contextmanager
 import types
 from typing import Optional, Sequence, Union
 
@@ -47,24 +48,29 @@ if _HAS_TRITON:
         SCALE: tl.constexpr,
         HAS_BIAS: tl.constexpr,
         FUSE_SILU: tl.constexpr,
+        BLOCK_M: tl.constexpr,
         BLOCK_C: tl.constexpr,
     ):
-        row = tl.program_id(0)
-        if row >= N_ROWS:
-            return
+        pid = tl.program_id(0)
+        rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
         cols = tl.arange(0, BLOCK_C)
-        mask = cols < C
-        x = tl.load(X_ptr + row * C + cols, mask=mask, other=0.0).to(tl.float32)
-        g = tl.load(G_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        ss = tl.sum(x * x, axis=0)
+        row_mask = rows < N_ROWS
+        col_mask = cols < C
+        mask_2d = row_mask[:, None] & col_mask[None, :]
+        offsets = rows[:, None] * C + cols[None, :]
+
+        # Load gamma (and optional bias) once per BLOCK_M rows
+        g = tl.load(G_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+        x = tl.load(X_ptr + offsets, mask=mask_2d, other=0.0).to(tl.float32)
+        ss = tl.sum(x * x, axis=1)
         inv_norm = tl.rsqrt(tl.maximum(ss, 1e-24)) * SCALE
-        y = x * inv_norm * g
+        y = x * inv_norm[:, None] * g[None, :]
         if HAS_BIAS:
-            b = tl.load(B_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-            y = y + b
+            b = tl.load(B_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+            y = y + b[None, :]
         if FUSE_SILU:
             y = y * tl.sigmoid(y)
-        tl.store(Y_ptr + row * C + cols, y, mask=mask)
+        tl.store(Y_ptr + offsets, y, mask=mask_2d)
 
 
 def triton_rms_norm(
@@ -90,9 +96,11 @@ def triton_rms_norm(
             y_flat = y.permute(0, 2, 3, 4, 1)
             n_rows = B * T * H * W
             block_c = triton.next_power_of_2(C)
+            block_m = 16 if block_c <= 256 else 8
+            grid = (triton.cdiv(n_rows, block_m),)
             has_bias = isinstance(bias, torch.Tensor)
             b_ptr = bias.contiguous() if has_bias else gamma
-            _rms_norm_cl_kernel[(n_rows,)](
+            _rms_norm_cl_kernel[grid](
                 x_flat,
                 gamma.contiguous(),
                 b_ptr,
@@ -102,6 +110,7 @@ def triton_rms_norm(
                 float(scale),
                 has_bias,
                 fuse_silu,
+                block_m,
                 block_c,
                 num_warps=4 if block_c <= 256 else 8,
             )
@@ -218,32 +227,92 @@ def patch_wan_vae_fast(model: nn.Module) -> nn.Module:
     return model
 
 
+@contextmanager
+def _fast_vae_cudnn_context(enable_benchmark: bool):
+    """Temporarily enable cuDNN autotuning for isolated VAE decode, then restore."""
+    if not enable_benchmark or not hasattr(torch.backends, "cudnn"):
+        yield
+        return
+    prev_det = torch.backends.cudnn.deterministic
+    prev_bench = torch.backends.cudnn.benchmark
+    try:
+        torch.backends.cudnn.deterministic = False
+        torch.backends.cudnn.benchmark = True
+        yield
+    finally:
+        torch.backends.cudnn.deterministic = prev_det
+        torch.backends.cudnn.benchmark = prev_bench
+
+
 def fast_decode_listcat(
     vae_model: nn.Module,
     z: torch.Tensor,
     scale: Sequence[Union[torch.Tensor, float]],
+    micro_batch_t: int = 1,
+    cudnn_benchmark: bool = False,
+    output_uint8: bool = False,
 ) -> torch.Tensor:
-    """Decode latents chunk-by-chunk with CPU list accumulation to cut peak VRAM."""
-    vae_model.clear_cache()
-    if isinstance(scale[0], torch.Tensor):
-        z = (
-            z / scale[1].view(1, vae_model.z_dim, 1, 1, 1)
-            + scale[0].view(1, vae_model.z_dim, 1, 1, 1)
-        )
-    else:
-        z = z / scale[1] + scale[0]
-    iter_ = z.shape[2]
-    x = vae_model.conv2(z)
-    outs = []
-    for i in range(iter_):
-        vae_model._conv_idx = [0]
-        out_ = vae_model.decoder(
-            x[:, :, i : i + 1, :, :],
-            feat_cache=vae_model._feat_map,
-            feat_idx=vae_model._conv_idx,
-        )
-        outs.append(out_.float().clamp_(-1, 1).cpu())
-    vae_model.clear_cache()
+    """Decode latents chunk-by-chunk with CPU list accumulation to cut peak VRAM.
+
+    Args:
+        vae_model: WanVAE_ instance.
+        z: Latent tensor [B, C, T, H, W].
+        scale: [mean, inv_std] scale sequence.
+        micro_batch_t: Temporal chunk size for i >= 1 (default 1; 2 is
+            mathematically identical to T=1 for CACHE_T=2 causal Conv3d and
+            improves GPU utilization).
+        cudnn_benchmark: If True, temporarily disables cudnn.deterministic and
+            enables cudnn.benchmark during decode, restoring previous flags on
+            exit.
+        output_uint8: If True, quantizes each decoded chunk to uint8 [0, 255]
+            on-device before D2H transfer (4x smaller PCIe transfer).
+    """
+    step_t = max(int(micro_batch_t), 1)
+    with _fast_vae_cudnn_context(cudnn_benchmark):
+        vae_model.clear_cache()
+        if isinstance(scale[0], torch.Tensor):
+            z = (
+                z / scale[1].view(1, vae_model.z_dim, 1, 1, 1)
+                + scale[0].view(1, vae_model.z_dim, 1, 1, 1)
+            )
+        else:
+            z = z / scale[1] + scale[0]
+        iter_ = z.shape[2]
+        x = vae_model.conv2(z)
+        outs = []
+
+        def _append_chunk(chunk_out: torch.Tensor) -> None:
+            if output_uint8:
+                u8 = (
+                    (chunk_out.float().clamp_(-1.0, 1.0) + 1.0) * 127.5
+                ).round().to(torch.uint8)
+                outs.append(u8.cpu())
+            else:
+                outs.append(chunk_out.float().clamp_(-1.0, 1.0).cpu())
+
+        if iter_ > 0:
+            # Frame 0 always runs with T=1 to initialize causal caches & 'Rep' state
+            vae_model._conv_idx = [0]
+            out_0 = vae_model.decoder(
+                x[:, :, 0:1, :, :],
+                feat_cache=vae_model._feat_map,
+                feat_idx=vae_model._conv_idx,
+            )
+            _append_chunk(out_0)
+
+            pos = 1
+            while pos < iter_:
+                end = min(pos + step_t, iter_)
+                vae_model._conv_idx = [0]
+                out_ = vae_model.decoder(
+                    x[:, :, pos:end, :, :],
+                    feat_cache=vae_model._feat_map,
+                    feat_idx=vae_model._conv_idx,
+                )
+                _append_chunk(out_)
+                pos = end
+
+        vae_model.clear_cache()
     return torch.cat(outs, dim=2)
 
 

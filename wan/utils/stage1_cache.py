@@ -154,7 +154,10 @@ class Stage1CondCache:
             data = _torch_load_cpu(path)
             out: Dict[str, torch.Tensor] = {}
             for field in ("clip_context", "y", "latent_motion_frames"):
-                t = data[field]
+                t = data.get(field)
+                if t is None:
+                    out[field] = None
+                    continue
                 if device is not None:
                     t = t.to(device)
                 if dtype is not None and field in ("clip_context", "y"):
@@ -170,7 +173,7 @@ class Stage1CondCache:
         key: str,
         clip_context: torch.Tensor,
         y: torch.Tensor,
-        latent_motion_frames: torch.Tensor,
+        latent_motion_frames: Optional[torch.Tensor] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
         path = self.image_path(key)
@@ -179,7 +182,11 @@ class Stage1CondCache:
         payload: Dict[str, Any] = {
             "clip_context": clip_context.detach().cpu(),
             "y": y.detach().cpu(),
-            "latent_motion_frames": latent_motion_frames.detach().cpu(),
+            "latent_motion_frames": (
+                latent_motion_frames.detach().cpu()
+                if latent_motion_frames is not None
+                else None
+            ),
         }
         if metadata:
             payload["metadata"] = metadata

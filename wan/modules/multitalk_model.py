@@ -137,7 +137,7 @@ class WanSelfAttention(nn.Module):
         self.norm_q = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
         self.norm_k = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
 
-    def forward(self, x, seq_lens, grid_sizes, freqs, ref_target_masks=None):
+    def forward(self, x, seq_lens, grid_sizes, freqs, ref_target_masks=None, compute_ref_attn_map=True):
         b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
 
         # query, key, value function
@@ -165,9 +165,16 @@ class WanSelfAttention(nn.Module):
         # output
         x = x.flatten(2)
         x = self.o(x)
-        with torch.no_grad():
-            x_ref_attn_map = get_attn_map_with_target(q.type_as(x), k.type_as(x), grid_sizes[0], 
-                                                    ref_target_masks=ref_target_masks)
+        if compute_ref_attn_map and ref_target_masks is not None:
+            with torch.no_grad():
+                x_ref_attn_map = get_attn_map_with_target(
+                    q.type_as(x),
+                    k.type_as(x),
+                    grid_sizes[0],
+                    ref_target_masks=ref_target_masks,
+                )
+        else:
+            x_ref_attn_map = None
 
         return x, x_ref_attn_map
 
@@ -186,17 +193,20 @@ class WanI2VCrossAttention(WanSelfAttention):
         self.v_img = nn.Linear(dim, dim)
         self.norm_k_img = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
 
-    def forward(self, x, context, context_lens):
-        context_img = context[:, :257]
-        context = context[:, 257:]
+    def forward(self, x, context, context_lens, precomputed_kv=None):
         b, n, d = x.size(0), self.num_heads, self.head_dim
 
-        # compute query, key, value
+        # compute query, and either reuse precomputed K/V or project from context
         q = self.norm_q(self.q(x)).view(b, -1, n, d)
-        k = self.norm_k(self.k(context)).view(b, -1, n, d)
-        v = self.v(context).view(b, -1, n, d)
-        k_img = self.norm_k_img(self.k_img(context_img)).view(b, -1, n, d)
-        v_img = self.v_img(context_img).view(b, -1, n, d)
+        if precomputed_kv is not None:
+            k, v, k_img, v_img = precomputed_kv
+        else:
+            context_img = context[:, :257]
+            context = context[:, 257:]
+            k = self.norm_k(self.k(context)).view(b, -1, n, d)
+            v = self.v(context).view(b, -1, n, d)
+            k_img = self.norm_k_img(self.k_img(context_img)).view(b, -1, n, d)
+            v_img = self.v_img(context_img).view(b, -1, n, d)
         if USE_SAGEATTN:
             img_x = sageattn(q, k_img, v_img, tensor_layout='NHD')
             x = sageattn(q, k, v, tensor_layout='NHD')
@@ -283,6 +293,7 @@ class WanAttentionBlock(nn.Module):
         audio_embedding=None,
         ref_target_masks=None,
         human_num=None,
+        static_kv=None,
     ):
 
         dtype = x.dtype
@@ -291,21 +302,33 @@ class WanAttentionBlock(nn.Module):
             e = (self.modulation.to(e.device) + e).chunk(6, dim=1)
         assert e[0].dtype == torch.float32
 
-        # self-attention
+        # self-attention (skip unused ref_attn_map in single-speaker mode)
+        need_ref_attn_map = (human_num is None) or (human_num > 1)
         y, x_ref_attn_map = self.self_attn(
             (self.norm1(x).float() * (1 + e[1]) + e[0]).type_as(x), seq_lens, grid_sizes,
-            freqs, ref_target_masks=ref_target_masks)
+            freqs, ref_target_masks=ref_target_masks, compute_ref_attn_map=need_ref_attn_map)
         with amp.autocast(dtype=torch.float32):
             x = x + y * e[2]
         
         x = x.to(dtype)
 
-        # cross-attention of text
-        x = x + self.cross_attn(self.norm3(x), context, context_lens)
+        # cross-attention of text + CLIP
+        ca_kv = (
+            (static_kv.k, static_kv.v, static_kv.k_img, static_kv.v_img)
+            if static_kv is not None
+            else None
+        )
+        x = x + self.cross_attn(self.norm3(x), context, context_lens, precomputed_kv=ca_kv)
 
         # cross attn of audio
+        audio_kv = (
+            (static_kv.audio_k, static_kv.audio_v)
+            if static_kv is not None
+            else None
+        )
         x_a = self.audio_cross_attn(self.norm_x(x), encoder_hidden_states=audio_embedding,
-                                        shape=grid_sizes[0], x_ref_attn_map=x_ref_attn_map, human_num=human_num)
+                                        shape=grid_sizes[0], x_ref_attn_map=x_ref_attn_map, human_num=human_num,
+                                        precomputed_kv=audio_kv)
         x = x + x_a
 
         y = self.ffn((self.norm2(x).float() * (1 + e[4]) + e[3]).to(dtype))
@@ -605,8 +628,9 @@ class WanModel(ModelMixin, ConfigMixin):
             y=None,
             audio=None,
             ref_target_masks=None,
+            static_kv_cache=None,
         ):
-        assert clip_fea is not None and y is not None
+        assert (clip_fea is not None or static_kv_cache is not None) and y is not None
 
         _, T, H, W = x[0].shape
         N_t = T // self.patch_size[0]
@@ -615,7 +639,12 @@ class WanModel(ModelMixin, ConfigMixin):
 
         if y is not None:
             x = [torch.cat([u, v], dim=0) for u, v in zip(x, y)]
-        x[0] = x[0].to(context[0].dtype)
+        target_dtype = (
+            static_kv_cache.context_dtype
+            if static_kv_cache is not None
+            else context[0].dtype
+        )
+        x[0] = x[0].to(target_dtype)
 
         # embeddings
         x = [self.patch_embedding(u.unsqueeze(0)) for u in x]
@@ -636,40 +665,44 @@ class WanModel(ModelMixin, ConfigMixin):
             e0 = self.time_projection(e).unflatten(1, (6, self.dim))
             assert e.dtype == torch.float32 and e0.dtype == torch.float32
 
-        # text embedding
         context_lens = None
-        context = self.text_embedding(
-            torch.stack([
-                torch.cat(
-                    [u, u.new_zeros(self.text_len - u.size(0), u.size(1))])
-                for u in context
-            ]))
+        if static_kv_cache is not None:
+            context = None
+            audio_embedding = None
+            human_num = static_kv_cache.human_num
+        else:
+            # text embedding
+            context = self.text_embedding(
+                torch.stack([
+                    torch.cat(
+                        [u, u.new_zeros(self.text_len - u.size(0), u.size(1))])
+                    for u in context
+                ]))
 
-        # clip embedding
-        if clip_fea is not None:
-            context_clip = self.img_emb(clip_fea) 
-            context = torch.concat([context_clip, context], dim=1).to(x.dtype)
+            # clip embedding
+            if clip_fea is not None:
+                context_clip = self.img_emb(clip_fea) 
+                context = torch.concat([context_clip, context], dim=1).to(x.dtype)
 
-        
-        audio_cond = audio.to(device=x.device, dtype=x.dtype)
-        first_frame_audio_emb_s = audio_cond[:, :1, ...] 
-        latter_frame_audio_emb = audio_cond[:, 1:, ...] 
-        latter_frame_audio_emb = rearrange(latter_frame_audio_emb, "b (n_t n) w s c -> b n_t n w s c", n=self.vae_scale) 
-        middle_index = self.audio_window // 2
-        latter_first_frame_audio_emb = latter_frame_audio_emb[:, :, :1, :middle_index+1, ...] 
-        latter_first_frame_audio_emb = rearrange(latter_first_frame_audio_emb, "b n_t n w s c -> b n_t (n w) s c") 
-        latter_last_frame_audio_emb = latter_frame_audio_emb[:, :, -1:, middle_index:, ...] 
-        latter_last_frame_audio_emb = rearrange(latter_last_frame_audio_emb, "b n_t n w s c -> b n_t (n w) s c") 
-        latter_middle_frame_audio_emb = latter_frame_audio_emb[:, :, 1:-1, middle_index:middle_index+1, ...] 
-        latter_middle_frame_audio_emb = rearrange(latter_middle_frame_audio_emb, "b n_t n w s c -> b n_t (n w) s c") 
-        latter_frame_audio_emb_s = torch.concat([latter_first_frame_audio_emb, latter_middle_frame_audio_emb, latter_last_frame_audio_emb], dim=2) 
-        audio_embedding = self.audio_proj(first_frame_audio_emb_s, latter_frame_audio_emb_s) 
-        human_num = len(audio_embedding)
-        audio_embedding = torch.concat(audio_embedding.split(1), dim=2).to(x.dtype)
+            audio_cond = audio.to(device=x.device, dtype=x.dtype)
+            first_frame_audio_emb_s = audio_cond[:, :1, ...] 
+            latter_frame_audio_emb = audio_cond[:, 1:, ...] 
+            latter_frame_audio_emb = rearrange(latter_frame_audio_emb, "b (n_t n) w s c -> b n_t n w s c", n=self.vae_scale) 
+            middle_index = self.audio_window // 2
+            latter_first_frame_audio_emb = latter_frame_audio_emb[:, :, :1, :middle_index+1, ...] 
+            latter_first_frame_audio_emb = rearrange(latter_first_frame_audio_emb, "b n_t n w s c -> b n_t (n w) s c") 
+            latter_last_frame_audio_emb = latter_frame_audio_emb[:, :, -1:, middle_index:, ...] 
+            latter_last_frame_audio_emb = rearrange(latter_last_frame_audio_emb, "b n_t n w s c -> b n_t (n w) s c") 
+            latter_middle_frame_audio_emb = latter_frame_audio_emb[:, :, 1:-1, middle_index:middle_index+1, ...] 
+            latter_middle_frame_audio_emb = rearrange(latter_middle_frame_audio_emb, "b n_t n w s c -> b n_t (n w) s c") 
+            latter_frame_audio_emb_s = torch.concat([latter_first_frame_audio_emb, latter_middle_frame_audio_emb, latter_last_frame_audio_emb], dim=2) 
+            audio_embedding = self.audio_proj(first_frame_audio_emb_s, latter_frame_audio_emb_s) 
+            human_num = len(audio_embedding)
+            audio_embedding = torch.concat(audio_embedding.split(1), dim=2).to(x.dtype)
 
-
-        # convert ref_target_masks to token_ref_target_masks
-        if ref_target_masks is not None:
+        # convert ref_target_masks to token_ref_target_masks (skip in single-speaker mode)
+        token_ref_target_masks = None
+        if ref_target_masks is not None and human_num > 1:
             ref_target_masks = ref_target_masks.unsqueeze(0).to(torch.float32) 
             token_ref_target_masks = nn.functional.interpolate(ref_target_masks, size=(N_h, N_w), mode='nearest') 
             token_ref_target_masks = token_ref_target_masks.squeeze(0)
@@ -758,8 +791,13 @@ class WanModel(ModelMixin, ConfigMixin):
                         x = block(x, **kwargs)
                     self.previous_residual_uncond = x - ori_x
         else:
-            for block in self.blocks:
-                x = block(x, **kwargs)
+            for blk_idx, block in enumerate(self.blocks):
+                blk_kv = (
+                    static_kv_cache.blocks[blk_idx]
+                    if static_kv_cache is not None
+                    else None
+                )
+                x = block(x, static_kv=blk_kv, **kwargs)
 
         # head
         x = self.head(x, e)
