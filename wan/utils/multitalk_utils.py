@@ -358,7 +358,7 @@ def adaptive_projected_guidance(
 
 
 
-def match_and_blend_colors(source_chunk: torch.Tensor, reference_image: torch.Tensor, strength: float) -> torch.Tensor:
+def match_and_blend_colors(source_chunk: torch.Tensor, reference_image: torch.Tensor, strength: float, use_gpu: bool = False) -> torch.Tensor:
     """
     Matches the color of a source video chunk to a reference image and blends with the original.
 
@@ -369,6 +369,8 @@ def match_and_blend_colors(source_chunk: torch.Tensor, reference_image: torch.Te
                                         Assumes B=1 and T=1 (single reference frame).
         strength (float): The strength of the color correction (0.0 to 1.0).
                           0.0 means no correction, 1.0 means full correction.
+        use_gpu (bool): If True and CUDA is available, use the PyTorch/GPU D65 CIE-Lab
+                        implementation instead of CPU skimage.
 
     Returns:
         torch.Tensor: The color-corrected and blended video chunk.
@@ -381,6 +383,10 @@ def match_and_blend_colors(source_chunk: torch.Tensor, reference_image: torch.Te
 
     if not 0.0 <= strength <= 1.0:
         raise ValueError(f"Strength must be between 0.0 and 1.0, got {strength}")
+
+    if use_gpu and torch.cuda.is_available():
+        from wan.modules.fast_vae import match_and_blend_colors_gpu
+        return match_and_blend_colors_gpu(source_chunk, reference_image, strength)
 
     device = source_chunk.device
     dtype = source_chunk.dtype

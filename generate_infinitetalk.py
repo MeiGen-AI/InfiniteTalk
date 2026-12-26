@@ -267,6 +267,25 @@ def _parse_args():
         default=None,
         help="Quantization type, must be 'int8' or 'fp8'."
     )
+    parser.add_argument(
+        "--fast_vae",
+        action="store_true",
+        default=False,
+        help="Enable fast 3D VAE decode (native cuDNN spatial pad, fused Triton RMS_norm+SiLU, CPU list-cat, and GPU Lab color matching)."
+    )
+    parser.add_argument(
+        "--vae_dtype",
+        type=str,
+        default="bf16",
+        choices=["bf16", "fp16", "fp32"],
+        help="VAE decode compute dtype when --fast_vae is enabled (default: bf16)."
+    )
+    parser.add_argument(
+        "--cond_cache_dir",
+        type=str,
+        default=None,
+        help="Optional directory for SHA-256 keyed Stage 1 conditioning cache (T5 prompt and reference image CLIP/VAE latents)."
+    )
     
     args = parser.parse_args()
 
