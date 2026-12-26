@@ -1,6 +1,5 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 import gc
-from inspect import ArgSpec
 import logging
 import json
 import math
@@ -475,11 +474,11 @@ class InfiniteTalkPipeline:
             full_audio_emb = torch.load(audio_embedding_path)
             if torch.isnan(full_audio_emb).any():
                 continue
-            if full_audio_emb.shape[0] <= frame_num:
+            if full_audio_emb.shape[0] < frame_num:
                 continue
             full_audio_embs.append(full_audio_emb) 
         
-        assert len(full_audio_embs) == HUMAN_NUMBER, f"Aduio file not exists or length not satisfies frame nums."
+        assert len(full_audio_embs) == HUMAN_NUMBER, f"Audio file not exists or length not satisfies frame nums."
 
         # preprocess text embedding
         if n_prompt == "":

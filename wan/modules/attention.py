@@ -3,12 +3,28 @@ import torch
 import torch.nn as nn
 from einops import rearrange, repeat
 from ..utils.multitalk_utils import RotaryPositionalEmbedding1D, normalize_and_scale, split_token_counts_and_frame_ids
-from xfuser.core.distributed import (
-    get_sequence_parallel_rank,
-    get_sequence_parallel_world_size,
-    get_sp_group,
-)
-import xformers.ops
+try:
+    from xfuser.core.distributed import (
+        get_sequence_parallel_rank,
+        get_sequence_parallel_world_size,
+        get_sp_group,
+    )
+except ImportError:
+    def _xfuser_unavailable(*args, **kwargs):
+        raise ImportError(
+            "xfuser is required for sequence parallel inference (enable_sp=True)."
+        )
+
+    get_sequence_parallel_rank = _xfuser_unavailable
+    get_sequence_parallel_world_size = _xfuser_unavailable
+    get_sp_group = _xfuser_unavailable
+
+try:
+    import xformers.ops as _xformers_ops
+    XFORMERS_AVAILABLE = True
+except ImportError:
+    _xformers_ops = None
+    XFORMERS_AVAILABLE = False
 
 try:
     import flash_attn_interface
@@ -60,6 +76,37 @@ def flash_attention(
     """
     half_dtypes = (torch.float16, torch.bfloat16)
     assert dtype in half_dtypes
+
+    use_fa3 = (version is None or version == 3) and FLASH_ATTN_3_AVAILABLE
+    use_fa2 = (not use_fa3) and FLASH_ATTN_2_AVAILABLE
+
+    if not use_fa3 and not use_fa2:
+        if q_lens is not None or k_lens is not None:
+            warnings.warn(
+                'Padding mask is disabled when falling back to scaled_dot_product_attention.'
+            )
+        out_dtype = q.dtype
+        q_sdpa = q * q_scale if q_scale is not None else q
+        if q_sdpa.device.type == 'cuda':
+            q_sdpa = q_sdpa if q_sdpa.dtype in half_dtypes else q_sdpa.to(dtype)
+            k_sdpa = k if k.dtype in half_dtypes else k.to(dtype)
+            v_sdpa = v if v.dtype in half_dtypes else v.to(dtype)
+            q_sdpa = q_sdpa.to(v_sdpa.dtype)
+            k_sdpa = k_sdpa.to(v_sdpa.dtype)
+        else:
+            k_sdpa = k.to(q_sdpa.dtype)
+            v_sdpa = v.to(q_sdpa.dtype)
+        out = torch.nn.functional.scaled_dot_product_attention(
+            q_sdpa.transpose(1, 2),
+            k_sdpa.transpose(1, 2),
+            v_sdpa.transpose(1, 2),
+            attn_mask=None,
+            dropout_p=dropout_p,
+            is_causal=causal,
+            scale=softmax_scale,
+        ).transpose(1, 2).contiguous()
+        return out.type(out_dtype)
+
     assert q.device.type == 'cuda' and q.size(-1) <= 256
 
     # params
@@ -188,6 +235,23 @@ def attention(
         return out
     
 
+def _memory_efficient_attention(q, k, v, attn_bias=None):
+    """Use xformers memory_efficient_attention when installed, else PyTorch SDPA."""
+    if XFORMERS_AVAILABLE:
+        return _xformers_ops.memory_efficient_attention(
+            q, k, v, attn_bias=attn_bias, op=None
+        )
+    if attn_bias is not None:
+        raise ImportError(
+            "xformers is required when attn_bias is provided (e.g. enable_sp=True)."
+        )
+    return torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+    ).transpose(1, 2).contiguous()
+
+
 class SingleStreamAttention(nn.Module):
     def __init__(
         self,
@@ -260,10 +324,12 @@ class SingleStreamAttention(nn.Module):
             sp_rank = get_sequence_parallel_rank()
             visual_seqlen, _ = split_token_counts_and_frame_ids(N_t, N_h * N_w, sp_size, sp_rank)
             assert kv_seq is not None, f"kv_seq should not be None."
-            attn_bias = xformers.ops.fmha.attn_bias.BlockDiagonalMask.from_seqlens(visual_seqlen, kv_seq)
+            if not XFORMERS_AVAILABLE:
+                raise ImportError("xformers is required when enable_sp=True.")
+            attn_bias = _xformers_ops.fmha.attn_bias.BlockDiagonalMask.from_seqlens(visual_seqlen, kv_seq)
         else:
             attn_bias = None
-        x = xformers.ops.memory_efficient_attention(q, encoder_k, encoder_v, attn_bias=attn_bias, op=None,)
+        x = _memory_efficient_attention(q, encoder_k, encoder_v, attn_bias=attn_bias)
         x = rearrange(x, "B M H K -> B H M K") 
 
         # linear transform
@@ -377,7 +443,7 @@ class SingleStreamMutiAttention(SingleStreamAttention):
         q = rearrange(q, "B H M K -> B M H K")
         encoder_k = rearrange(encoder_k, "B H M K -> B M H K")
         encoder_v = rearrange(encoder_v, "B H M K -> B M H K")
-        x = xformers.ops.memory_efficient_attention(q, encoder_k, encoder_v, attn_bias=None, op=None,)
+        x = _memory_efficient_attention(q, encoder_k, encoder_v, attn_bias=None)
         x = rearrange(x, "B M H K -> B H M K")
 
         # linear transform
