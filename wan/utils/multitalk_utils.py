@@ -4,11 +4,21 @@ from einops import rearrange
 import torch
 import torch.nn as nn
 
-from xfuser.core.distributed import (
-    get_sequence_parallel_rank,
-    get_sequence_parallel_world_size,
-    get_sp_group,
-)
+try:
+    from xfuser.core.distributed import (
+        get_sequence_parallel_rank,
+        get_sequence_parallel_world_size,
+        get_sp_group,
+    )
+except ImportError:
+    def _xfuser_unavailable(*args, **kwargs):
+        raise ImportError(
+            "xfuser is required for sequence parallel inference (use_usp / enable_sp=True)."
+        )
+
+    get_sequence_parallel_rank = _xfuser_unavailable
+    get_sequence_parallel_world_size = _xfuser_unavailable
+    get_sp_group = _xfuser_unavailable
 from einops import rearrange, repeat
 from functools import lru_cache
 import imageio

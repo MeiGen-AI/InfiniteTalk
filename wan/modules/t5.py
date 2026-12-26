@@ -503,9 +503,21 @@ class T5EncoderModel:
                     return_tokenizer=False,
                     dtype=dtype,
                     device=torch.device('meta'))
-            logging.info(f'Loading quantized T5 from {os.path.join(quant_dir, f"t5_{quant}.safetensors")}')
-            model_state_dict = load_file(os.path.join(quant_dir, f"t5_{quant}.safetensors"))
-            with open(os.path.join(quant_dir, f"t5_map_{quant}.json"), "r") as f:
+            t5_weight_path = os.path.join(quant_dir, f"t5_{quant}.safetensors")
+            t5_map_path = os.path.join(quant_dir, f"t5_map_{quant}.json")
+            if not (os.path.exists(t5_weight_path) and os.path.exists(t5_map_path)):
+                fp8_weight_path = os.path.join(quant_dir, "t5_fp8.safetensors")
+                fp8_map_path = os.path.join(quant_dir, "t5_map_fp8.json")
+                if os.path.exists(fp8_weight_path) and os.path.exists(fp8_map_path):
+                    logging.warning(
+                        f"Quantized T5 checkpoint for '{quant}' not found at {t5_weight_path}; "
+                        f"falling back to FP8 T5 at {fp8_weight_path}."
+                    )
+                    t5_weight_path = fp8_weight_path
+                    t5_map_path = fp8_map_path
+            logging.info(f'Loading quantized T5 from {t5_weight_path}')
+            model_state_dict = load_file(t5_weight_path)
+            with open(t5_map_path, "r") as f:
                 quantization_map = json.load(f)
             requantize(model, model_state_dict, quantization_map, device='cpu')
         else:

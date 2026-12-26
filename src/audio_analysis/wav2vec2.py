@@ -10,6 +10,22 @@ class Wav2Vec2Model(Wav2Vec2Model):
     def __init__(self, config: Wav2Vec2Config):
         super().__init__(config)
 
+    @classmethod
+    def from_pretrained(cls, pretrained_model_name_or_path, *model_args, **kwargs):
+        if "attn_implementation" not in kwargs:
+            try:
+                return super().from_pretrained(
+                    pretrained_model_name_or_path,
+                    *model_args,
+                    attn_implementation="eager",
+                    **kwargs,
+                )
+            except TypeError:
+                pass
+        return super().from_pretrained(
+            pretrained_model_name_or_path, *model_args, **kwargs
+        )
+
     def forward(
         self,
         input_values,
@@ -20,7 +36,8 @@ class Wav2Vec2Model(Wav2Vec2Model):
         output_hidden_states=None,
         return_dict=None,
     ):
-        self.config.output_attentions = True
+        if getattr(self.config, "_attn_implementation", "eager") == "eager":
+            self.config.output_attentions = True
 
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -84,7 +101,8 @@ class Wav2Vec2Model(Wav2Vec2Model):
         output_hidden_states=None,
         return_dict=None,
     ):
-        self.config.output_attentions = True
+        if getattr(self.config, "_attn_implementation", "eager") == "eager":
+            self.config.output_attentions = True
 
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
