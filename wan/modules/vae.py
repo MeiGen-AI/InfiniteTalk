@@ -131,14 +131,32 @@ class Resample(nn.Module):
                     feat_cache[idx] = cache_x
                     feat_idx[0] += 1
 
-                    x = x.reshape(b, 2, c, t, h, w)
-                    x = torch.stack((x[:, 0, :, :, :, :], x[:, 1, :, :, :, :]),
-                                    3)
-                    x = x.reshape(b, c, t * 2, h, w)
+                    if x.is_contiguous(memory_format=torch.channels_last_3d):
+                        x = (
+                            x.permute(0, 2, 3, 4, 1)
+                            .view(b, t, h, w, 2, c)
+                            .permute(0, 1, 4, 2, 3, 5)
+                            .reshape(b, t * 2, h, w, c)
+                            .permute(0, 4, 1, 2, 3)
+                        )
+                    else:
+                        x = x.reshape(b, 2, c, t, h, w)
+                        x = torch.stack((x[:, 0, :, :, :, :], x[:, 1, :, :, :, :]),
+                                        3)
+                        x = x.reshape(b, c, t * 2, h, w)
         t = x.shape[2]
-        x = rearrange(x, 'b c t h w -> (b t) c h w')
-        x = self.resample(x)
-        x = rearrange(x, '(b t) c h w -> b c t h w', t=t)
+        if x.is_contiguous(memory_format=torch.channels_last_3d):
+            x = x.permute(0, 2, 3, 4, 1).reshape(b * t, h, w, c).permute(0, 3, 1, 2)
+            x = self.resample(x)
+            _, c_out, h_out, w_out = x.shape
+            if x.is_contiguous(memory_format=torch.channels_last):
+                x = x.permute(0, 2, 3, 1).reshape(b, t, h_out, w_out, c_out).permute(0, 4, 1, 2, 3)
+            else:
+                x = x.reshape(b, t, c_out, h_out, w_out).permute(0, 2, 1, 3, 4).contiguous(memory_format=torch.channels_last_3d)
+        else:
+            x = rearrange(x, 'b c t h w -> (b t) c h w')
+            x = self.resample(x)
+            x = rearrange(x, '(b t) c h w -> b c t h w', t=t)
 
         if self.mode == 'downsample3d':
             if feat_cache is not None:
@@ -643,6 +661,36 @@ class WanVAE:
             pretrained_path=vae_pth,
             z_dim=z_dim,
         ).eval().requires_grad_(False).to(device)
+        self._fast_vae = False
+        self._fast_vae_dtype = None
+        self._fast_vae_scale = None
+        self._fast_vae_micro_batch_t = 1
+        self._fast_vae_cudnn_benchmark = False
+        self._fast_vae_output_uint8 = False
+
+    def enable_fast_decode(
+        self,
+        dtype=torch.bfloat16,
+        micro_batch_t: int = 1,
+        cudnn_benchmark: bool = False,
+        output_uint8: bool = False,
+    ):
+        """Enable opt-in fast 3D VAE decode (native cuDNN pad, fused RMS+SiLU, list-cat)."""
+        from .fast_vae import patch_wan_vae_fast
+
+        patch_wan_vae_fast(self.model)
+        self.model.conv2 = self.model.conv2.to(device=self.device, dtype=dtype)
+        self.model.decoder = self.model.decoder.to(device=self.device, dtype=dtype)
+        self._fast_vae_dtype = dtype
+        self._fast_vae_scale = [
+            s.to(device=self.device, dtype=dtype) if isinstance(s, torch.Tensor) else s
+            for s in self.scale
+        ]
+        self._fast_vae_micro_batch_t = max(int(micro_batch_t), 1)
+        self._fast_vae_cudnn_benchmark = bool(cudnn_benchmark)
+        self._fast_vae_output_uint8 = bool(output_uint8)
+        self._fast_vae = True
+        return self
 
     def encode(self, videos):
         """
@@ -655,6 +703,25 @@ class WanVAE:
             ]
 
     def decode(self, zs):
+        if self._fast_vae:
+            from .fast_vae import fast_decode_listcat
+
+            with torch.no_grad():
+                return [
+                    fast_decode_listcat(
+                        self.model,
+                        u.unsqueeze(0).to(
+                            device=self.device,
+                            dtype=self._fast_vae_dtype,
+                            memory_format=torch.channels_last_3d,
+                        ),
+                        self._fast_vae_scale,
+                        micro_batch_t=self._fast_vae_micro_batch_t,
+                        cudnn_benchmark=self._fast_vae_cudnn_benchmark,
+                        output_uint8=self._fast_vae_output_uint8,
+                    ).squeeze(0)
+                    for u in zs
+                ]
         with amp.autocast(dtype=self.dtype):
             return [
                 self.model.decode(u.unsqueeze(0),

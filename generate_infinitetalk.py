@@ -267,6 +267,80 @@ def _parse_args():
         default=None,
         help="Quantization type, must be 'int8' or 'fp8'."
     )
+    parser.add_argument(
+        "--fast_vae",
+        action="store_true",
+        default=False,
+        help="Enable fast 3D VAE decode (native cuDNN spatial pad, fused Triton RMS_norm+SiLU, CPU list-cat, and GPU Lab color matching)."
+    )
+    parser.add_argument(
+        "--vae_dtype",
+        type=str,
+        default="bf16",
+        choices=["bf16", "fp16", "fp32"],
+        help="VAE decode compute dtype when --fast_vae is enabled (default: bf16)."
+    )
+    parser.add_argument(
+        "--cond_cache_dir",
+        type=str,
+        default=None,
+        help="Optional directory for SHA-256 keyed Stage 1 conditioning cache (T5 prompt and reference image CLIP/VAE latents)."
+    )
+    parser.add_argument(
+        "--step_schedule",
+        type=str,
+        default="default",
+        choices=["default", "lightx2v_shift5"],
+        help="Opt-in distilled timestep schedule ('default' or 'lightx2v_shift5')."
+    )
+    parser.add_argument(
+        "--drop_near_zero_step",
+        action="store_true",
+        default=False,
+        help="Drop trailing near-zero (<2% noise) timestep on distilled shift schedules (e.g. 0.007->0 on 4-step shift=7)."
+    )
+    parser.add_argument(
+        "--skip_step_gc",
+        action="store_true",
+        default=False,
+        help="Skip per-step empty_cache/ipc_collect stalls inside the denoising loop."
+    )
+    parser.add_argument(
+        "--right_size_final_chunk",
+        action="store_true",
+        default=False,
+        help="Right-size the final multi-chunk clip to the smallest valid 4k+1 frame count covering remaining audio."
+    )
+    parser.add_argument(
+        "--vae_micro_batch_t",
+        type=int,
+        default=1,
+        help="Temporal micro-batch size for fast VAE decode on i >= 1 (2 is lossless for CACHE_T=2)."
+    )
+    parser.add_argument(
+        "--vae_cudnn_benchmark",
+        action="store_true",
+        default=False,
+        help="Temporarily enable cudnn.benchmark and disable cudnn.deterministic during isolated fast VAE decode."
+    )
+    parser.add_argument(
+        "--static_kv_cache",
+        action="store_true",
+        default=False,
+        help="Precompute invariant cross-attention and audio K/V projections once before step 0 at CFG=1."
+    )
+    parser.add_argument(
+        "--evict_static_kv",
+        action="store_true",
+        default=False,
+        help="Evict static cross-attention K/V and conditioning encoder weights after precompute (single-chunk CFG=1)."
+    )
+    parser.add_argument(
+        "--ffn_chunks",
+        type=int,
+        default=1,
+        help="Split DiT FFN sequence tokens into N chunks (e.g. 2 halves peak FFN activation VRAM, bit-exact)."
+    )
     
     args = parser.parse_args()
 

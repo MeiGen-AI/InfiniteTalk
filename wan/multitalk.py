@@ -1,6 +1,5 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 import gc
-from inspect import ArgSpec
 import logging
 import json
 import math
@@ -30,6 +29,18 @@ from .modules.multitalk_model import WanModel, WanLayerNorm, WanRMSNorm
 from .modules.t5 import T5EncoderModel, T5LayerNorm, T5RelativeEmbedding
 from .modules.vae import WanVAE, CausalConv3d, RMS_norm, Upsample
 from .utils.multitalk_utils import MomentumBuffer, adaptive_projected_guidance, match_and_blend_colors
+from .utils.stage1_cache import Stage1CondCache
+from .utils.fast_stack_v4 import (
+    build_distilled_timesteps,
+    compute_right_sized_frame_num,
+    is_static_image_path,
+    should_skip_null_audio_pass,
+)
+from .modules.static_kv_cache import (
+    enable_chunked_ffn,
+    evict_static_kv_weights,
+    precompute_static_kv,
+)
 from src.vram_management import AutoWrappedQLinear, AutoWrappedLinear, AutoWrappedModule, enable_vram_management
 from wan.utils.utils import convert_video_to_h264, extract_specific_frames, get_video_codec
 from wan.wan_lora import WanLoraWrapper
@@ -419,6 +430,32 @@ class InfiniteTalkPipeline:
         else:
             self.model.disable_teacache()
 
+        use_fast_vae = bool(getattr(extra_args, 'fast_vae', False))
+        vae_dtype_map = {
+            'bf16': torch.bfloat16,
+            'fp16': torch.float16,
+            'fp32': torch.float32,
+        }
+        vae_dtype = vae_dtype_map.get(getattr(extra_args, 'vae_dtype', 'bf16'), torch.bfloat16)
+        vae_micro_batch_t = int(getattr(extra_args, 'vae_micro_batch_t', 1))
+        vae_cudnn_benchmark = bool(getattr(extra_args, 'vae_cudnn_benchmark', False))
+        step_schedule = getattr(extra_args, 'step_schedule', 'default')
+        drop_near_zero_step = bool(getattr(extra_args, 'drop_near_zero_step', False))
+        skip_step_gc = bool(getattr(extra_args, 'skip_step_gc', False))
+        right_size_final_chunk = bool(getattr(extra_args, 'right_size_final_chunk', False))
+        use_static_kv_cache = bool(getattr(extra_args, 'static_kv_cache', False))
+        evict_static_kv = bool(getattr(extra_args, 'evict_static_kv', False))
+        ffn_chunks = int(getattr(extra_args, 'ffn_chunks', 1))
+        if ffn_chunks > 1:
+            enable_chunked_ffn(self.model, num_chunks=ffn_chunks)
+        cond_cache = Stage1CondCache(getattr(extra_args, 'cond_cache_dir', None))
+        if use_fast_vae and getattr(self, 'vae', None) is not None:
+            self.vae.enable_fast_decode(
+                dtype=vae_dtype,
+                micro_batch_t=vae_micro_batch_t,
+                cudnn_benchmark=vae_cudnn_benchmark,
+            )
+
         input_prompt = input_data['prompt']
         cond_file_path = input_data['cond_video']
         codec = get_video_codec(cond_file_path)
@@ -484,21 +521,40 @@ class InfiniteTalkPipeline:
         # preprocess text embedding
         if n_prompt == "":
             n_prompt = self.sample_neg_prompt
-        if not self.t5_cpu:
-            self.text_encoder.model.to(self.device)
-            context, context_null = self.text_encoder([input_prompt, n_prompt], self.device)
-            if offload_model:
-                self.text_encoder.model.cpu()
+        t5_cache_key = (
+            cond_cache.t5_key(
+                input_prompt,
+                n_prompt,
+                max_len=self.config.text_len,
+                dtype=self.config.t5_dtype,
+            )
+            if cond_cache.enabled
+            else None
+        )
+        cached_t5 = cond_cache.load_t5(t5_cache_key, device=self.device) if t5_cache_key else None
+        if cached_t5 is not None:
+            context, context_null = cached_t5
         else:
-            context = self.text_encoder([input_prompt], torch.device('cpu'))
-            context_null = self.text_encoder([n_prompt], torch.device('cpu'))
-            context = [t.to(self.device) for t in context]
-            context_null = [t.to(self.device) for t in context_null]
+            if not self.t5_cpu:
+                self.text_encoder.model.to(self.device)
+                context, context_null = self.text_encoder([input_prompt, n_prompt], self.device)
+                if offload_model:
+                    self.text_encoder.model.cpu()
+            else:
+                context = self.text_encoder([input_prompt], torch.device('cpu'))
+                context_null = self.text_encoder([n_prompt], torch.device('cpu'))
+                context = [t.to(self.device) for t in context]
+                context_null = [t.to(self.device) for t in context_null]
+            if t5_cache_key:
+                cond_cache.save_t5(t5_cache_key, context, context_null)
 
         torch_gc()
         # prepare params for video generation
         indices = (torch.arange(2 * 2 + 1) - 2) * 1 
-        clip_length = frame_num
+        is_static_image_cond = is_static_image_path(cond_file_path)
+        static_img_mem_cache = {}
+        cur_frame_num = frame_num
+        clip_length = cur_frame_num
         is_first_clip = True
         arrive_last_frame = False
         cur_motion_frames_num = 1
@@ -535,21 +591,19 @@ class InfiniteTalkPipeline:
 
             h, w = cond_image.shape[-2], cond_image.shape[-1]
             lat_h, lat_w = h // self.vae_stride[1], w // self.vae_stride[2]
-            max_seq_len = ((frame_num - 1) // self.vae_stride[0] + 1) * lat_h * lat_w // (
+            max_seq_len = ((cur_frame_num - 1) // self.vae_stride[0] + 1) * lat_h * lat_w // (
                 self.patch_size[1] * self.patch_size[2])
             max_seq_len = int(math.ceil(max_seq_len / self.sp_size)) * self.sp_size
 
-
-
             noise = torch.randn(
-                16, (frame_num - 1) // 4 + 1,
+                16, (cur_frame_num - 1) // 4 + 1,
                 lat_h,
                 lat_w,
                 dtype=torch.float32,
                 device=self.device) 
 
             # get mask
-            msk = torch.ones(1, frame_num, lat_h, lat_w, device=self.device)
+            msk = torch.ones(1, cur_frame_num, lat_h, lat_w, device=self.device)
             msk[:, 1:] = 0
             msk = torch.concat([
                 torch.repeat_interleave(msk[:, 0:1], repeats=4, dim=1), msk[:, 1:]
@@ -559,27 +613,81 @@ class InfiniteTalkPipeline:
             msk = msk.transpose(1, 2).to(self.param_dtype) # B 4 T H W
 
             with torch.no_grad():
-                # get clip embedding
-                self.clip.model.to(self.device)
-                clip_context = self.clip.visual(cond_image[:, :, -1:, :, :]).to(self.param_dtype) 
-                if offload_model:
-                    self.clip.model.cpu()
-                torch_gc()
-
-                # zero padding and vae encode
-                video_frames = torch.zeros(1, cond_image.shape[1], frame_num-cond_image.shape[2], target_h, target_w).to(self.device)
-                padding_frames_pixels_values = torch.concat([cond_image, video_frames], dim=2)
-                y = self.vae.encode(padding_frames_pixels_values) 
-                y = torch.stack(y).to(self.param_dtype) # B C T H W
                 cur_motion_frames_latent_num = int(1 + (cur_motion_frames_num-1) // 4)
-
-                if is_first_clip:
-                    latent_motion_frames = self.vae.encode(cond_image)[0]
+                can_reuse_static_img = is_first_clip or is_static_image_cond
+                mem_key = (target_h, target_w, cur_frame_num)
+                img_cache_key = (
+                    cond_cache.image_key(
+                        cond_file_path,
+                        target_h,
+                        target_w,
+                        cur_frame_num,
+                        dtype=self.param_dtype,
+                    )
+                    if (cond_cache.enabled and can_reuse_static_img and os.path.isfile(cond_file_path))
+                    else None
+                )
+                if can_reuse_static_img and mem_key in static_img_mem_cache:
+                    clip_context, y, cached_first_lmf = static_img_mem_cache[mem_key]
+                    if is_first_clip:
+                        latent_motion_frames = cached_first_lmf
+                    else:
+                        latent_motion_frames = self.vae.encode(cond_frame)[0]
                 else:
-                    latent_motion_frames = self.vae.encode(cond_frame)[0]
+                    cached_img = (
+                        cond_cache.load_image_cond(
+                            img_cache_key,
+                            device=self.device,
+                            dtype=self.param_dtype,
+                        )
+                        if img_cache_key
+                        else None
+                    )
+                    if cached_img is not None:
+                        clip_context = cached_img['clip_context']
+                        y = cached_img['y']
+                        if is_first_clip:
+                            latent_motion_frames = cached_img['latent_motion_frames']
+                        else:
+                            latent_motion_frames = self.vae.encode(cond_frame)[0]
+                        if is_static_image_cond:
+                            static_img_mem_cache[mem_key] = (
+                                clip_context,
+                                y,
+                                cached_img['latent_motion_frames'],
+                            )
+                    else:
+                        # get clip embedding
+                        self.clip.model.to(self.device)
+                        clip_context = self.clip.visual(cond_image[:, :, -1:, :, :]).to(self.param_dtype) 
+                        if offload_model:
+                            self.clip.model.cpu()
+                        torch_gc()
 
-                y = torch.concat([msk, y], dim=1) # B 4+C T H W
-                torch_gc()
+                        # zero padding and vae encode
+                        video_frames = torch.zeros(1, cond_image.shape[1], cur_frame_num-cond_image.shape[2], target_h, target_w).to(self.device)
+                        padding_frames_pixels_values = torch.concat([cond_image, video_frames], dim=2)
+                        y = self.vae.encode(padding_frames_pixels_values) 
+                        y = torch.stack(y).to(self.param_dtype) # B C T H W
+
+                        if is_first_clip:
+                            latent_motion_frames = self.vae.encode(cond_image)[0]
+                            first_lmf = latent_motion_frames
+                        else:
+                            latent_motion_frames = self.vae.encode(cond_frame)[0]
+                            first_lmf = None
+
+                        y = torch.concat([msk, y], dim=1) # B 4+C T H W
+                        if is_static_image_cond:
+                            static_img_mem_cache[mem_key] = (clip_context, y, first_lmf)
+                        if img_cache_key and is_first_clip:
+                            cond_cache.save_image_cond(
+                                img_cache_key,
+                                clip_context,
+                                y,
+                                latent_motion_frames,
+                            )
+                        torch_gc()
             
 
             # construct human mask
@@ -635,12 +743,16 @@ class InfiniteTalkPipeline:
             # evaluation mode
             with torch.no_grad(), no_sync():
                 
-                # prepare timesteps
-                timesteps = list(np.linspace(self.num_timesteps, 1, sampling_steps, dtype=np.float32))
-                timesteps.append(0.)
-                timesteps = [torch.tensor([t], device=self.device) for t in timesteps]
-                if self.use_timestep_transform:
-                    timesteps = [timestep_transform(t, shift=shift, num_timesteps=self.num_timesteps) for t in timesteps]
+                # prepare timesteps (supports default, lightx2v_shift5, and drop_near_zero_step)
+                timesteps = build_distilled_timesteps(
+                    sampling_steps=sampling_steps,
+                    shift=shift,
+                    num_timesteps=self.num_timesteps,
+                    use_timestep_transform=self.use_timestep_transform,
+                    schedule_mode=step_schedule,
+                    drop_near_zero_step=drop_near_zero_step,
+                    device=self.device,
+                )
                 
                 # sample videos
                 latent = noise
@@ -705,6 +817,23 @@ class InfiniteTalkPipeline:
                     audio_momentumbuffer = MomentumBuffer(extra_args.apg_momentum) 
 
 
+                skip_null_audio = should_skip_null_audio_pass(
+                    text_guide_scale, audio_guide_scale
+                )
+                chunk_static_kv = None
+                if use_static_kv_cache and skip_null_audio:
+                    chunk_static_kv = precompute_static_kv(
+                        self.model,
+                        context=[context],
+                        clip_fea=clip_context,
+                        audio=audio_embs,
+                        dtype=self.param_dtype,
+                        store_device=self.device,
+                    )
+                    if evict_static_kv and max_frames_num <= frame_num:
+                        evict_static_kv_weights(self.model)
+                        torch_gc()
+
                 progress_wrap = partial(tqdm, total=len(timesteps)-1) if progress else (lambda x: x)
                 for i in progress_wrap(range(len(timesteps)-1)):
                     timestep = timesteps[i]
@@ -713,48 +842,60 @@ class InfiniteTalkPipeline:
 
                     # inference with CFG strategy
                     noise_pred_cond = self.model(
-                    latent_model_input, t=timestep, **arg_c)[0] 
-                    torch_gc()
-
-                    if math.isclose(text_guide_scale, 1.0):
-                        noise_pred_drop_audio = self.model(
-                            latent_model_input, t=timestep, **arg_null_audio)[0]  
-                        torch_gc()
-                    else:
-                        noise_pred_drop_text = self.model(
-                            latent_model_input, t=timestep, **arg_null_text)[0] 
-                        torch_gc()
-                        noise_pred_uncond = self.model(
-                            latent_model_input, t=timestep, **arg_null)[0]  
+                        latent_model_input,
+                        t=timestep,
+                        static_kv_cache=chunk_static_kv,
+                        **arg_c,
+                    )[0]
+                    if not skip_step_gc:
                         torch_gc()
 
-                    if extra_args.use_apg:
-                        # correct update direction
-                        if math.isclose(text_guide_scale, 1.0):
-                            diff_uncond_audio  = noise_pred_cond - noise_pred_drop_audio
-                            noise_pred = noise_pred_cond + (audio_guide_scale - 1)* adaptive_projected_guidance(diff_uncond_audio, 
-                                                                                            noise_pred_cond, 
-                                                                                            momentum_buffer=audio_momentumbuffer, 
-                                                                                            norm_threshold=extra_args.apg_norm_threshold)
-                        else:
-                            diff_uncond_text  = noise_pred_cond - noise_pred_drop_text
-                            diff_uncond_audio = noise_pred_drop_text - noise_pred_uncond
-                            noise_pred = noise_pred_cond + (text_guide_scale - 1) * adaptive_projected_guidance(diff_uncond_text, 
-                                                                                                                noise_pred_cond, 
-                                                                                                                momentum_buffer=text_momentumbuffer, 
-                                                                                                                norm_threshold=extra_args.apg_norm_threshold) \
-                                + (audio_guide_scale - 1) * adaptive_projected_guidance(diff_uncond_audio, 
-                                                                                            noise_pred_cond, 
-                                                                                            momentum_buffer=audio_momentumbuffer, 
-                                                                                            norm_threshold=extra_args.apg_norm_threshold)
+                    if skip_null_audio:
+                        # CFG=1 short-circuit: drop_audio + 1.0*(cond - drop_audio) == cond
+                        noise_pred = noise_pred_cond
                     else:
-                        # vanilla CFG strategy
                         if math.isclose(text_guide_scale, 1.0):
-                            noise_pred = noise_pred_drop_audio + audio_guide_scale* (noise_pred_cond - noise_pred_drop_audio)  
+                            noise_pred_drop_audio = self.model(
+                                latent_model_input, t=timestep, **arg_null_audio)[0]  
+                            if not skip_step_gc:
+                                torch_gc()
                         else:
-                            noise_pred = noise_pred_uncond + text_guide_scale * (
-                                noise_pred_cond - noise_pred_drop_text) + \
-                                audio_guide_scale * (noise_pred_drop_text - noise_pred_uncond)  
+                            noise_pred_drop_text = self.model(
+                                latent_model_input, t=timestep, **arg_null_text)[0] 
+                            if not skip_step_gc:
+                                torch_gc()
+                            noise_pred_uncond = self.model(
+                                latent_model_input, t=timestep, **arg_null)[0]  
+                            if not skip_step_gc:
+                                torch_gc()
+
+                        if extra_args.use_apg:
+                            # correct update direction
+                            if math.isclose(text_guide_scale, 1.0):
+                                diff_uncond_audio  = noise_pred_cond - noise_pred_drop_audio
+                                noise_pred = noise_pred_cond + (audio_guide_scale - 1)* adaptive_projected_guidance(diff_uncond_audio, 
+                                                                                                noise_pred_cond, 
+                                                                                                momentum_buffer=audio_momentumbuffer, 
+                                                                                                norm_threshold=extra_args.apg_norm_threshold)
+                            else:
+                                diff_uncond_text  = noise_pred_cond - noise_pred_drop_text
+                                diff_uncond_audio = noise_pred_drop_text - noise_pred_uncond
+                                noise_pred = noise_pred_cond + (text_guide_scale - 1) * adaptive_projected_guidance(diff_uncond_text, 
+                                                                                                                    noise_pred_cond, 
+                                                                                                                    momentum_buffer=text_momentumbuffer, 
+                                                                                                                    norm_threshold=extra_args.apg_norm_threshold) \
+                                    + (audio_guide_scale - 1) * adaptive_projected_guidance(diff_uncond_audio, 
+                                                                                                noise_pred_cond, 
+                                                                                                momentum_buffer=audio_momentumbuffer, 
+                                                                                                norm_threshold=extra_args.apg_norm_threshold)
+                        else:
+                            # vanilla CFG strategy
+                            if math.isclose(text_guide_scale, 1.0):
+                                noise_pred = noise_pred_drop_audio + audio_guide_scale* (noise_pred_cond - noise_pred_drop_audio)  
+                            else:
+                                noise_pred = noise_pred_uncond + text_guide_scale * (
+                                    noise_pred_cond - noise_pred_drop_text) + \
+                                    audio_guide_scale * (noise_pred_drop_text - noise_pred_uncond)  
                     noise_pred = -noise_pred  
 
                     # update latent
@@ -785,7 +926,12 @@ class InfiniteTalkPipeline:
             videos = torch.stack(videos).cpu() # B C T H W
             # >>> START OF COLOR CORRECTION STEP <<<
             if color_correction_strength > 0.0 and original_color_reference is not None:
-                videos = match_and_blend_colors(videos, original_color_reference, color_correction_strength)
+                videos = match_and_blend_colors(
+                    videos,
+                    original_color_reference,
+                    color_correction_strength,
+                    use_gpu=use_fast_vae,
+                )
             # >>> END OF COLOR CORRECTION STEP <<<
 
             if is_first_clip:
@@ -801,15 +947,27 @@ class InfiniteTalkPipeline:
             cur_motion_frames_num = motion_frame
 
             cond_frame = videos[:, :, -cur_motion_frames_num:].to(torch.float32).to(self.device)
-            audio_start_idx += (frame_num - cur_motion_frames_num)
+            audio_start_idx += (cur_frame_num - cur_motion_frames_num)
+            target_total_frames = min(max_frames_num, len(full_audio_embs[0]))
+            if right_size_final_chunk and (audio_start_idx + frame_num) >= target_total_frames:
+                remaining_new = max(target_total_frames - (audio_start_idx + cur_motion_frames_num), 1)
+                cur_frame_num = compute_right_sized_frame_num(
+                    remaining_audio_frames=remaining_new,
+                    motion_frames=cur_motion_frames_num,
+                    max_frame_num=frame_num,
+                    is_first_clip=False,
+                )
+            else:
+                cur_frame_num = frame_num
+            clip_length = cur_frame_num
             audio_end_idx = audio_start_idx + clip_length
 
-            cond_image = extract_specific_frames(cond_file_path, audio_start_idx)
-            # cond_image = Image.fromarray(cond_image)
-            cond_image = resize_and_centercrop(cond_image, (target_h, target_w))
-            cond_image = cond_image / 255
-            cond_image = (cond_image - 0.5) * 2 # normalization
-            cond_image = cond_image.to(self.device)  # 1 C 1 H W
+            if not is_static_image_cond:
+                cond_image = extract_specific_frames(cond_file_path, audio_start_idx)
+                cond_image = resize_and_centercrop(cond_image, (target_h, target_w))
+                cond_image = cond_image / 255
+                cond_image = (cond_image - 0.5) * 2 # normalization
+                cond_image = cond_image.to(self.device)  # 1 C 1 H W
 
             # Repeat audio emb
             if audio_end_idx >= min(max_frames_num, len(full_audio_embs[0])):
