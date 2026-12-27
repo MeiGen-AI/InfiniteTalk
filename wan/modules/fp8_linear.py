@@ -141,13 +141,14 @@ class FP8ScaledLinear(nn.Module):
                 x_fp8, x_scale = quantize_act_fp8_per_row(x_2d)
                 scale_b = self.weight_scale.t().contiguous()
             else:
-                x_fp32 = x_2d.float()
+                # Fast native-dtype amax + reciprocal multiply (avoids 4x larger FP32 activation copy)
                 x_scale = (
-                    x_fp32.abs().amax().clamp_min(1e-12) / FP8_E4M3_MAX
+                    x_2d.abs().amax().float().clamp_min(1e-12) / FP8_E4M3_MAX
                 ).reshape(1)
+                inv_scale = (1.0 / x_scale).to(x_2d.dtype)
                 x_fp8 = (
-                    (x_fp32 / x_scale)
-                    .clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
+                    (x_2d * inv_scale)
+                    .clamp_(-FP8_E4M3_MAX, FP8_E4M3_MAX)
                     .to(torch.float8_e4m3fn)
                 )
                 scale_b = self.weight_scale

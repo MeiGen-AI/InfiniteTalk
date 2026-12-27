@@ -3,12 +3,26 @@ import torch
 import torch.nn as nn
 from einops import rearrange, repeat
 from ..utils.multitalk_utils import RotaryPositionalEmbedding1D, normalize_and_scale, split_token_counts_and_frame_ids
-from xfuser.core.distributed import (
-    get_sequence_parallel_rank,
-    get_sequence_parallel_world_size,
-    get_sp_group,
-)
-import xformers.ops
+try:
+    from xfuser.core.distributed import (
+        get_sequence_parallel_rank,
+        get_sequence_parallel_world_size,
+        get_sp_group,
+    )
+except ImportError:
+    def get_sequence_parallel_rank():
+        return 0
+
+    def get_sequence_parallel_world_size():
+        return 1
+
+    def get_sp_group():
+        return None
+
+try:
+    import xformers.ops
+except ImportError:
+    xformers = None
 
 try:
     import flash_attn_interface
@@ -270,7 +284,12 @@ class SingleStreamAttention(nn.Module):
             attn_bias = xformers.ops.fmha.attn_bias.BlockDiagonalMask.from_seqlens(visual_seqlen, kv_seq)
         else:
             attn_bias = None
-        x = xformers.ops.memory_efficient_attention(q, encoder_k, encoder_v, attn_bias=attn_bias, op=None)
+        if xformers is not None:
+            x = xformers.ops.memory_efficient_attention(q, encoder_k, encoder_v, attn_bias=attn_bias, op=None)
+        else:
+            x = torch.nn.functional.scaled_dot_product_attention(
+                q.transpose(1, 2), encoder_k.transpose(1, 2), encoder_v.transpose(1, 2)
+            ).transpose(1, 2).contiguous()
 
         # linear transform (x is already BMHK -> reshape directly to BNC)
         x = x.reshape(B, N, C)
@@ -384,7 +403,12 @@ class SingleStreamMutiAttention(SingleStreamAttention):
             q = rearrange(q, "B H M K -> B M H K")
             encoder_k = rearrange(encoder_k, "B H M K -> B M H K")
             encoder_v = rearrange(encoder_v, "B H M K -> B M H K")
-        x = xformers.ops.memory_efficient_attention(q, encoder_k, encoder_v, attn_bias=None, op=None,)
+        if xformers is not None:
+            x = xformers.ops.memory_efficient_attention(q, encoder_k, encoder_v, attn_bias=None, op=None)
+        else:
+            x = torch.nn.functional.scaled_dot_product_attention(
+                q.transpose(1, 2), encoder_k.transpose(1, 2), encoder_v.transpose(1, 2)
+            ).transpose(1, 2).contiguous()
         x = rearrange(x, "B M H K -> B H M K")
 
         # linear transform
